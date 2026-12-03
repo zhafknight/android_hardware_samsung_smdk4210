@@ -25,6 +25,7 @@
 #include <cutils/log.h>
 #include <errno.h>
 #include <stdio.h>
+#include <string.h>
 
 #include "SecFimc.h"
 
@@ -204,7 +205,7 @@ int fimc_v4l2_set_src(int fd, unsigned int hw_ver, s5p_fimc_img_info *src)
 
     crop.type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
 
-    if(hw_ver == 0x50) {
+    if(hw_ver >= 0x50) {
         crop.c.left = src->start_x;
         crop.c.top = src->start_y;
     } else {
@@ -444,6 +445,13 @@ int fimc_switch_color_format(int color_space)
             return V4L2_PIX_FMT_NV21;
             break;
 
+        // Exynos4 gralloc stores flexible camera YUV as one contiguous NV21
+        // allocation. Accepting the public format here keeps Camera3 output on
+        // the physical-address FIMC path instead of forcing a CPU conversion.
+        case HAL_PIXEL_FORMAT_YCbCr_420_888:
+            return V4L2_PIX_FMT_NV21;
+            break;
+
         case HAL_PIXEL_FORMAT_YCbCr_422_P:
             return V4L2_PIX_FMT_YUV422P;
             break;
@@ -469,6 +477,7 @@ int fimc_switch_color_format(int color_space)
             break;
 
         case HAL_PIXEL_FORMAT_CUSTOM_YCbCr_420_SP:
+        case HAL_PIXEL_FORMAT_CUSTOM_YCbCr_420_SP_TILED:
             return V4L2_PIX_FMT_NV12T;
             break;
 
@@ -518,7 +527,7 @@ SecFimc::SecFimc()
 #ifdef DEBUG_LIB_FIMC
     ALOGD("%s", __func__);
 #endif
-    mS5pFimc.dev_fd = 0;
+    mS5pFimc.dev_fd = -1;
     memset(&mS5pFimc.out_buf, 0, sizeof(struct fimc_buffer));
     memset(&mS5pFimc.params, 0, sizeof(s5p_fimc_params_t));
     mS5pFimc.use_ext_out_mem = 0;
@@ -572,7 +581,7 @@ bool SecFimc::create(FIMC_DEV fimc_dev,
     mFlagSetDstParam = false;
     mFlagStreamOn = false;
 
-    mS5pFimc.dev_fd = 0;
+    mS5pFimc.dev_fd = -1;
     memset(&mS5pFimc.out_buf, 0, sizeof(struct fimc_buffer));
     memset(&mS5pFimc.params, 0, sizeof(s5p_fimc_params_t));
     mS5pFimc.use_ext_out_mem = 0;
@@ -582,10 +591,11 @@ bool SecFimc::create(FIMC_DEV fimc_dev,
 
 
     /* open device file */
-    if(mS5pFimc.dev_fd == 0) {
+    if(mS5pFimc.dev_fd < 0) {
         mS5pFimc.dev_fd = open(node, O_RDWR);
         if(mS5pFimc.dev_fd < 0) {
-            ALOGE("%s:: %s Post processor open error\n", __func__, node);
+            ALOGE("%s:: %s Post processor open error: %s", __func__, node,
+                  strerror(errno));
             return false;
         }
     }
@@ -597,17 +607,17 @@ bool SecFimc::create(FIMC_DEV fimc_dev,
     ret = ioctl(mS5pFimc.dev_fd, VIDIOC_QUERYCAP, &mFimcCap);
     if (ret < 0) {
         ALOGE("VIDIOC_QUERYCAP failed\n");
-        return false;
+        goto FAIL;
     }
 
     if (!(mFimcCap.capabilities & V4L2_CAP_STREAMING)) {
         ALOGE("%s has no streaming support\n", node);
-        return false;
+        goto FAIL;
     }
 
     if (!(mFimcCap.capabilities & V4L2_CAP_VIDEO_OUTPUT)) {
         ALOGE("%s is no video output\n", node);
-        return false;
+        goto FAIL;
     }
 
     /*
@@ -617,7 +627,7 @@ bool SecFimc::create(FIMC_DEV fimc_dev,
     ret = ioctl(mS5pFimc.dev_fd, VIDIOC_G_FMT, &fmt);
     if (ret < 0) {
         ALOGE("%s:: Error in video VIDIOC_G_FMT\n", __FUNCTION__);
-        return false;
+        goto FAIL;
     }
 
     /*
@@ -629,7 +639,7 @@ bool SecFimc::create(FIMC_DEV fimc_dev,
     ret = ioctl(mS5pFimc.dev_fd, VIDIOC_G_CTRL, &vc);
     if (ret < 0) {
         ALOGE("Error in video VIDIOC_G_CTRL - V4L2_CID_RESERVED_MEM_BAES_ADDR (%d)\n", ret);
-        return false;
+        goto FAIL;
     }
 
     if (vc.value < 0) {
@@ -662,6 +672,13 @@ bool SecFimc::create(FIMC_DEV fimc_dev,
     mFlagCreate = true;
 
     return true;
+
+FAIL:
+    // A failed probe must release the exclusive V4L2 node.  Otherwise the
+    // next decoder instance may find /dev/video0 busy and lose FIMC CSC.
+    close(mS5pFimc.dev_fd);
+    mS5pFimc.dev_fd = -1;
+    return false;
 }
 
 bool SecFimc::destroy()
@@ -695,8 +712,9 @@ bool SecFimc::destroy()
     }
 
     /* close */
-    if(mS5pFimc.dev_fd != 0)
+    if(mS5pFimc.dev_fd >= 0)
         close(mS5pFimc.dev_fd);
+    mS5pFimc.dev_fd = -1;
 
     mFlagCreate = false;
     mFlagStreamOn = false;
