@@ -35,7 +35,7 @@
 #include "SEC_OMX_Basecomponent.h"
 
 #define MAX_VIDEO_INPUTBUFFER_NUM    5
-#define MAX_VIDEO_OUTPUTBUFFER_NUM   4
+#define MAX_VIDEO_OUTPUTBUFFER_NUM   24
 
 #define DEFAULT_FRAME_WIDTH          176
 #define DEFAULT_FRAME_HEIGHT         144
@@ -94,12 +94,11 @@ typedef struct _SEC_OMX_VIDEOENC_COMPONENT
     OMX_VIDEO_PARAM_QUANTIZATIONTYPE quantization;
     OMX_VIDEO_PARAM_INTRAREFRESHTYPE intraRefresh;
     OMX_BOOL bFirstFrame;
-    OMX_BOOL bNativeInputCapable;
-    OMX_BOOL bCurrentInputNative;
-    OMX_BOOL bNativeInputLogged;
-    OMX_BUFFERHEADERTYPE *pNativePendingInputBuffer;
     MFC_ENC_INPUT_BUFFER MFCEncInputBuffer[MFC_INPUT_BUFFER_NUM_MAX];
     OMX_U32  indexInputBuffer;
+    OMX_BOOL bZeroCopyInput;
+    OMX_BOOL bZeroCopyActive;
+    MFC_ENC_ADDR_INFO zeroCopyAddr;
 } SEC_OMX_VIDEOENC_COMPONENT;
 
 #ifdef __cplusplus
@@ -160,9 +159,6 @@ OMX_ERRORTYPE SEC_OMX_VideoEncodeComponentInit(OMX_IN OMX_HANDLETYPE hComponent)
 OMX_ERRORTYPE SEC_OMX_VideoEncodeComponentDeinit(OMX_IN OMX_HANDLETYPE hComponent);
 OMX_BOOL SEC_Check_BufferProcess_State(SEC_OMX_BASECOMPONENT *pSECComponent);
 void SEC_UpdateFrameSize(OMX_COMPONENTTYPE *pOMXComponent);
-OMX_ERRORTYPE SEC_OMX_InputBufferReturnDirect(
-    OMX_COMPONENTTYPE *pOMXComponent,
-    OMX_BUFFERHEADERTYPE *bufferHeader);
 
 #ifdef __cplusplus
 }

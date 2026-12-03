@@ -225,7 +225,7 @@ void Set_Mpeg4Enc_Param(SSBSIP_MFC_ENC_MPEG4_PARAM *pMpeg4Param, SEC_OMX_BASECOM
     switch (pVideoEnc->eControlRate[OUTPUT_PORT_INDEX]) {
     case OMX_Video_ControlRateVariable:
         SEC_OSAL_Log(SEC_LOG_TRACE, "Video Encode VBR");
-        pMpeg4Param->EnableFRMRateControl = 0;        // 0: Disable, 1: Frame level RC
+        pMpeg4Param->EnableFRMRateControl = (pMpeg4Param->Bitrate > 0) ? 1 : 0;
         pMpeg4Param->CBRPeriodRf          = 100;
         break;
     case OMX_Video_ControlRateConstant:
@@ -236,7 +236,7 @@ void Set_Mpeg4Enc_Param(SSBSIP_MFC_ENC_MPEG4_PARAM *pMpeg4Param, SEC_OMX_BASECOM
     case OMX_Video_ControlRateDisable:
     default: //Android default
         SEC_OSAL_Log(SEC_LOG_TRACE, "Video Encode VBR");
-        pMpeg4Param->EnableFRMRateControl = 0;
+        pMpeg4Param->EnableFRMRateControl = (pMpeg4Param->Bitrate > 0) ? 1 : 0;
         pMpeg4Param->CBRPeriodRf          = 100;
         break;
     }
@@ -347,7 +347,7 @@ void Set_H263Enc_Param(SSBSIP_MFC_ENC_H263_PARAM *pH263Param, SEC_OMX_BASECOMPON
     switch (pVideoEnc->eControlRate[OUTPUT_PORT_INDEX]) {
     case OMX_Video_ControlRateVariable:
         SEC_OSAL_Log(SEC_LOG_TRACE, "Video Encode VBR");
-        pH263Param->EnableFRMRateControl = 0;        // 0: Disable, 1: Frame level RC
+        pH263Param->EnableFRMRateControl = (pH263Param->Bitrate > 0) ? 1 : 0;
         pH263Param->CBRPeriodRf          = 100;
         break;
     case OMX_Video_ControlRateConstant:
@@ -358,7 +358,7 @@ void Set_H263Enc_Param(SSBSIP_MFC_ENC_H263_PARAM *pH263Param, SEC_OMX_BASECOMPON
     case OMX_Video_ControlRateDisable:
     default: //Android default
         SEC_OSAL_Log(SEC_LOG_TRACE, "Video Encode VBR");
-        pH263Param->EnableFRMRateControl = 0;
+        pH263Param->EnableFRMRateControl = (pH263Param->Bitrate > 0) ? 1 : 0;
         pH263Param->CBRPeriodRf          = 100;
         break;
     }
@@ -1061,6 +1061,11 @@ OMX_ERRORTYPE SEC_MFC_Mpeg4Enc_Init(OMX_COMPONENTTYPE *pOMXComponent)
     case OMX_SEC_COLOR_FormatNV12LVirtualAddress:
         hMFCHandle = (OMX_PTR)SsbSipMfcEncOpen();
         break;
+    case OMX_COLOR_FormatAndroidOpaque: {
+        SSBIP_MFC_BUFFER_TYPE buf_type = NO_CACHE;
+        hMFCHandle = (OMX_PTR)SsbSipMfcEncOpenExt(&buf_type);
+        break;
+    }
     default: {
         SSBIP_MFC_BUFFER_TYPE buf_type = CACHE;
         hMFCHandle = (OMX_PTR)SsbSipMfcEncOpenExt(&buf_type);
@@ -1123,6 +1128,8 @@ OMX_ERRORTYPE SEC_MFC_Mpeg4Enc_Init(OMX_COMPONENTTYPE *pOMXComponent)
     pVideoEnc->indexInputBuffer = 0;
 
     pVideoEnc->bFirstFrame = OMX_TRUE;
+    pVideoEnc->bZeroCopyInput = OMX_FALSE;
+    pVideoEnc->bZeroCopyActive = OMX_FALSE;
 
 #ifdef NONBLOCK_MODE_PROCESS
     pVideoEnc->NBEncThread.bExitEncodeThread = OMX_FALSE;
@@ -1457,10 +1464,17 @@ OMX_ERRORTYPE SEC_MFC_Mpeg4_Encode_Block(OMX_COMPONENTTYPE *pOMXComponent, SEC_O
         pInputInfo->CPhyAddr = addrInfo.pAddrC;
         break;
     default:
-        pInputInfo->YPhyAddr = pVideoEnc->MFCEncInputBuffer[pVideoEnc->indexInputBuffer].YPhyAddr;
-        pInputInfo->CPhyAddr = pVideoEnc->MFCEncInputBuffer[pVideoEnc->indexInputBuffer].CPhyAddr;
-        pInputInfo->YVirAddr = pVideoEnc->MFCEncInputBuffer[pVideoEnc->indexInputBuffer].YVirAddr;
-        pInputInfo->CVirAddr = pVideoEnc->MFCEncInputBuffer[pVideoEnc->indexInputBuffer].CVirAddr;
+        if (pVideoEnc->bZeroCopyInput == OMX_TRUE) {
+            pInputInfo->YPhyAddr = pVideoEnc->zeroCopyAddr.pAddrY;
+            pInputInfo->CPhyAddr = pVideoEnc->zeroCopyAddr.pAddrC;
+            pInputInfo->YVirAddr = NULL;
+            pInputInfo->CVirAddr = NULL;
+        } else {
+            pInputInfo->YPhyAddr = pVideoEnc->MFCEncInputBuffer[pVideoEnc->indexInputBuffer].YPhyAddr;
+            pInputInfo->CPhyAddr = pVideoEnc->MFCEncInputBuffer[pVideoEnc->indexInputBuffer].CPhyAddr;
+            pInputInfo->YVirAddr = pVideoEnc->MFCEncInputBuffer[pVideoEnc->indexInputBuffer].YVirAddr;
+            pInputInfo->CVirAddr = pVideoEnc->MFCEncInputBuffer[pVideoEnc->indexInputBuffer].CVirAddr;
+        }
         break;
     }
 
@@ -1548,7 +1562,19 @@ OMX_ERRORTYPE SEC_MFC_Mpeg4Enc_bufferProcess(OMX_COMPONENTTYPE *pOMXComponent, S
     }
 
 #ifdef NONBLOCK_MODE_PROCESS
-    ret = SEC_MFC_Mpeg4_Encode_Nonblock(pOMXComponent, pInputData, pOutputData);
+    {
+        SEC_OMX_VIDEOENC_COMPONENT *pVideoEnc =
+            (SEC_OMX_VIDEOENC_COMPONENT *)pSECComponent->hComponentHandle;
+        if (pVideoEnc->bZeroCopyInput == OMX_TRUE || pVideoEnc->bZeroCopyActive == OMX_TRUE) {
+            if (pVideoEnc->NBEncThread.bEncoderRun != OMX_FALSE) {
+                SEC_OSAL_SemaphoreWait(pVideoEnc->NBEncThread.hEncFrameEnd);
+                pVideoEnc->NBEncThread.bEncoderRun = OMX_FALSE;
+            }
+            ret = SEC_MFC_Mpeg4_Encode_Block(pOMXComponent, pInputData, pOutputData);
+        } else {
+            ret = SEC_MFC_Mpeg4_Encode_Nonblock(pOMXComponent, pInputData, pOutputData);
+        }
+    }
 #else
     ret = SEC_MFC_Mpeg4_Encode_Block(pOMXComponent, pInputData, pOutputData);
 #endif
@@ -1766,6 +1792,10 @@ OMX_ERRORTYPE SEC_OMX_ComponentDeinit(OMX_HANDLETYPE hComponent)
     }
     pOMXComponent = (OMX_COMPONENTTYPE *)hComponent;
     pSECComponent = (SEC_OMX_BASECOMPONENT *)pOMXComponent->pComponentPrivate;
+
+    ret = SEC_OMX_BaseComponent_ThreadStop(pOMXComponent);
+    if (ret != OMX_ErrorNone)
+        goto EXIT;
 
     SEC_OSAL_Free(pSECComponent->componentName);
     pSECComponent->componentName = NULL;

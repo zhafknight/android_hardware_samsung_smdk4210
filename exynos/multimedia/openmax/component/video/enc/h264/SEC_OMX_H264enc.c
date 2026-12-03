@@ -27,8 +27,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/resource.h>
-#include <time.h>
 
 #include "SEC_OMX_Macros.h"
 #include "SEC_OMX_Basecomponent.h"
@@ -42,8 +40,6 @@
 #include "SEC_OMX_H264enc.h"
 #include "SsbSipMfcApi.h"
 #include "color_space_convertor.h"
-
-#define SEC_OMX_ANDROID_PRIORITY_VIDEO (-10)
 
 #undef  SEC_LOG_TAG
 #define SEC_LOG_TAG    "SEC_H264_ENC"
@@ -220,6 +216,10 @@ void Set_H264Enc_Param(SSBSIP_MFC_ENC_H264_PARAM *pH264Arg, SEC_OMX_BASECOMPONEN
     pH264Arg->ProfileIDC   = OMXAVCProfileToProfileIDC(pH264Enc->AVCComponent[OUTPUT_PORT_INDEX].eProfile); //0;  //(OMX_VIDEO_AVCProfileMain)
     pH264Arg->LevelIDC     = OMXAVCLevelToLevelIDC(pH264Enc->AVCComponent[OUTPUT_PORT_INDEX].eLevel);       //40; //(OMX_VIDEO_AVCLevel4)
     pH264Arg->FrameRate    = (pSECInputPort->portDefinition.format.video.xFramerate) >> 16;
+    if (pH264Arg->FrameRate == 0)
+        pH264Arg->FrameRate = (pSECOutputPort->portDefinition.format.video.xFramerate) >> 16;
+    if (pH264Arg->FrameRate == 0)
+        pH264Arg->FrameRate = 30;
     pH264Arg->SliceArgument = 0;          // Slice mb/byte size number
     pH264Arg->NumberBFrames = 0;            // 0 ~ 2
     pH264Arg->NumberReferenceFrames = 1;
@@ -234,11 +234,6 @@ void Set_H264Enc_Param(SSBSIP_MFC_ENC_H264_PARAM *pH264Arg, SEC_OMX_BASECOMPONEN
     pH264Arg->Transform8x8Mode =
             (pH264Enc->AVCComponent[OUTPUT_PORT_INDEX].eProfile ==
              OMX_VIDEO_AVCProfileHigh) ? 1 : 0; // High profile only
-    if (pH264Enc->AVCComponent[OUTPUT_PORT_INDEX].eProfile ==
-        OMX_VIDEO_AVCProfileBaseline) {
-        _SEC_OSAL_Log(SEC_LOG_WARNING, SEC_LOG_TAG,
-                      "Hardware H.264 Baseline uses CAVLC and 4x4 transform");
-    }
     pH264Arg->DarkDisable     = 1;
     pH264Arg->SmoothDisable   = 1;
     pH264Arg->StaticDisable   = 1;
@@ -252,8 +247,15 @@ void Set_H264Enc_Param(SSBSIP_MFC_ENC_H264_PARAM *pH264Arg, SEC_OMX_BASECOMPONEN
     switch (pVideoEnc->eControlRate[OUTPUT_PORT_INDEX]) {
     case OMX_Video_ControlRateVariable:
         SEC_OSAL_Log(SEC_LOG_TRACE, "Video Encode VBR");
-        pH264Arg->EnableFRMRateControl = 0;        // 0: Disable, 1: Frame level RC
-        pH264Arg->EnableMBRateControl  = 0;        // 0: Disable, 1:MB level RC
+        /*
+         * Exynos4 MFC5.1 ignores MFC_ENC_RC_BIT_RATE completely unless
+         * frame-level RC is enabled (mfc_enc.c writes 0 to both RC_BIT_RATE
+         * and RC_FRAME_RATE when in_rc_fr_en == 0, causing unbounded ~75 Mbps
+         * fixed-QP output at 1080p). Use frame-level RC with a loose reaction
+         * coefficient (100) for VBR so target bitrates are honored smoothly.
+         */
+        pH264Arg->EnableFRMRateControl = (pH264Arg->Bitrate > 0) ? 1 : 0;
+        pH264Arg->EnableMBRateControl  = 0;
         pH264Arg->CBRPeriodRf  = 100;
         break;
     case OMX_Video_ControlRateConstant:
@@ -265,7 +267,7 @@ void Set_H264Enc_Param(SSBSIP_MFC_ENC_H264_PARAM *pH264Arg, SEC_OMX_BASECOMPONEN
     case OMX_Video_ControlRateDisable:
     default: //Android default
         SEC_OSAL_Log(SEC_LOG_TRACE, "Video Encode VBR");
-        pH264Arg->EnableFRMRateControl = 0;
+        pH264Arg->EnableFRMRateControl = (pH264Arg->Bitrate > 0) ? 1 : 0;
         pH264Arg->EnableMBRateControl  = 0;
         pH264Arg->CBRPeriodRf  = 100;
         break;
@@ -848,17 +850,8 @@ OMX_ERRORTYPE SEC_MFC_EncodeThread(OMX_HANDLETYPE hComponent)
     SEC_OMX_BASECOMPONENT *pSECComponent = (SEC_OMX_BASECOMPONENT *)pOMXComponent->pComponentPrivate;
     SEC_OMX_VIDEOENC_COMPONENT *pVideoEnc = (SEC_OMX_VIDEOENC_COMPONENT *)pSECComponent->hComponentHandle;
     SEC_H264ENC_HANDLE    *pH264Enc = (SEC_H264ENC_HANDLE *)pVideoEnc->hCodecHandle;
-    OMX_U32                measuredFrames = 0;
-    OMX_U64                totalEncodeUs = 0;
-    OMX_U32                maxEncodeUs = 0;
 
     FunctionIn();
-
-    if (setpriority(PRIO_PROCESS, 0,
-                    SEC_OMX_ANDROID_PRIORITY_VIDEO) != 0) {
-        SEC_OSAL_Log(SEC_LOG_WARNING,
-                     "Could not set MFC encode-worker priority");
-    }
 
     if (hComponent == NULL) {
         ret = OMX_ErrorBadParameter;
@@ -869,38 +862,7 @@ OMX_ERRORTYPE SEC_MFC_EncodeThread(OMX_HANDLETYPE hComponent)
         SEC_OSAL_SemaphoreWait(pVideoEnc->NBEncThread.hEncFrameStart);
 
         if (pVideoEnc->NBEncThread.bExitEncodeThread == OMX_FALSE) {
-            struct timespec startTime;
-            struct timespec endTime;
-            OMX_U64 elapsedUs;
-
-            clock_gettime(CLOCK_MONOTONIC, &startTime);
             pH264Enc->hMFCH264Handle.returnCodec = SsbSipMfcEncExe(pH264Enc->hMFCH264Handle.hMFCHandle);
-            clock_gettime(CLOCK_MONOTONIC, &endTime);
-
-            elapsedUs = (OMX_U64)(endTime.tv_sec - startTime.tv_sec) *
-                    1000000ULL;
-            if (endTime.tv_nsec >= startTime.tv_nsec) {
-                elapsedUs += (OMX_U64)(endTime.tv_nsec -
-                        startTime.tv_nsec) / 1000ULL;
-            } else {
-                elapsedUs -= 1000000ULL;
-                elapsedUs += (OMX_U64)(1000000000L + endTime.tv_nsec -
-                        startTime.tv_nsec) / 1000ULL;
-            }
-            totalEncodeUs += elapsedUs;
-            if (elapsedUs > maxEncodeUs)
-                maxEncodeUs = (OMX_U32)elapsedUs;
-            measuredFrames++;
-
-            if (measuredFrames == 150) {
-                _SEC_OSAL_Log(SEC_LOG_WARNING, SEC_LOG_TAG,
-                              "Hardware MFC cadence: avg %llu us, max %u us over %u frames",
-                              totalEncodeUs / measuredFrames, maxEncodeUs,
-                              measuredFrames);
-                measuredFrames = 0;
-                totalEncodeUs = 0;
-                maxEncodeUs = 0;
-            }
             SEC_OSAL_SemaphorePost(pVideoEnc->NBEncThread.hEncFrameEnd);
         }
     }
@@ -937,6 +899,17 @@ OMX_ERRORTYPE SEC_MFC_H264Enc_Init(OMX_COMPONENTTYPE *pOMXComponent)
     case OMX_SEC_COLOR_FormatNV12LVirtualAddress:
         hMFCHandle = (OMX_PTR)SsbSipMfcEncOpen();
         break;
+    case OMX_COLOR_FormatAndroidOpaque: {
+        /*
+         * Camera3/FIMC3 writes NV12 directly to DRAM for zero-copy MFC DMA,
+         * and any RGBA fallback writes sequentially into write-combined staging
+         * memory. Avoid CACHE mode so MFC does not run outer_flush_all() on
+         * every single frame.
+         */
+        SSBIP_MFC_BUFFER_TYPE buf_type = NO_CACHE;
+        hMFCHandle = (OMX_PTR)SsbSipMfcEncOpenExt(&buf_type);
+        break;
+    }
     default: {
         SSBIP_MFC_BUFFER_TYPE buf_type = CACHE;
         hMFCHandle = (OMX_PTR)SsbSipMfcEncOpenExt(&buf_type);
@@ -994,16 +967,8 @@ OMX_ERRORTYPE SEC_MFC_H264Enc_Init(OMX_COMPONENTTYPE *pOMXComponent)
     pVideoEnc->indexInputBuffer = 0;
 
     pVideoEnc->bFirstFrame = OMX_TRUE;
-#ifdef USE_METADATABUFFERTYPE
-    pVideoEnc->bNativeInputCapable =
-            (pSECInputPort->portDefinition.format.video.eColorFormat ==
-             OMX_COLOR_FormatAndroidOpaque) ? OMX_TRUE : OMX_FALSE;
-#else
-    pVideoEnc->bNativeInputCapable = OMX_FALSE;
-#endif
-    pVideoEnc->bCurrentInputNative = OMX_FALSE;
-    pVideoEnc->bNativeInputLogged = OMX_FALSE;
-    pVideoEnc->pNativePendingInputBuffer = NULL;
+    pVideoEnc->bZeroCopyInput = OMX_FALSE;
+    pVideoEnc->bZeroCopyActive = OMX_FALSE;
 
 #ifdef NONBLOCK_MODE_PROCESS
     pVideoEnc->NBEncThread.bExitEncodeThread = OMX_FALSE;
@@ -1040,16 +1005,6 @@ OMX_ERRORTYPE SEC_MFC_H264Enc_Terminate(OMX_COMPONENTTYPE *pOMXComponent)
     pH264Enc = (SEC_H264ENC_HANDLE *)((SEC_OMX_VIDEOENC_COMPONENT *)pSECComponent->hComponentHandle)->hCodecHandle;
 #ifdef NONBLOCK_MODE_PROCESS
     if (pVideoEnc->NBEncThread.hNBEncodeThread != NULL) {
-        if (pVideoEnc->NBEncThread.bEncoderRun != OMX_FALSE) {
-            SEC_OSAL_SemaphoreWait(pVideoEnc->NBEncThread.hEncFrameEnd);
-            pVideoEnc->NBEncThread.bEncoderRun = OMX_FALSE;
-        }
-        if (pVideoEnc->pNativePendingInputBuffer != NULL) {
-            OMX_BUFFERHEADERTYPE *pendingBuffer =
-                    pVideoEnc->pNativePendingInputBuffer;
-            pVideoEnc->pNativePendingInputBuffer = NULL;
-            SEC_OMX_InputBufferReturnDirect(pOMXComponent, pendingBuffer);
-        }
         pVideoEnc->NBEncThread.bExitEncodeThread = OMX_TRUE;
         SEC_OSAL_SemaphorePost(pVideoEnc->NBEncThread.hEncFrameStart);
         SEC_OSAL_ThreadTerminate(pVideoEnc->NBEncThread.hNBEncodeThread);
@@ -1078,35 +1033,6 @@ EXIT:
 
     return ret;
 }
-
-#ifdef USE_METADATABUFFERTYPE
-static OMX_ERRORTYPE SEC_MFC_H264_GetNativeInput(
-        SEC_OMX_DATA *pInputData, MFC_ENC_ADDR_INFO *pAddrInfo)
-{
-    OMX_PTR ppBuf[3] = { NULL, NULL, NULL };
-    OMX_PTR physBuf[2] = { NULL, NULL };
-    OMX_ERRORTYPE ret;
-
-    if (pInputData == NULL || pAddrInfo == NULL)
-        return OMX_ErrorBadParameter;
-
-    ret = SEC_OSAL_GetInfoFromMetaData(pInputData, ppBuf);
-    if (ret != OMX_ErrorNone || ppBuf[0] == NULL)
-        return OMX_ErrorBadParameter;
-
-    ret = SEC_OSAL_GetPhysANBHandle((OMX_U32)ppBuf[0], physBuf);
-    if (ret != OMX_ErrorNone || physBuf[0] == NULL || physBuf[1] == NULL)
-        return OMX_ErrorUnsupportedSetting;
-
-    if ((((OMX_U32)physBuf[0] & 0xffff) != 0) ||
-        (((OMX_U32)physBuf[1] & 0x7ff) != 0))
-        return OMX_ErrorUnsupportedSetting;
-
-    pAddrInfo->pAddrY = physBuf[0];
-    pAddrInfo->pAddrC = physBuf[1];
-    return OMX_ErrorNone;
-}
-#endif
 
 OMX_ERRORTYPE SEC_MFC_H264_Encode_Nonblock(OMX_COMPONENTTYPE *pOMXComponent, SEC_OMX_DATA *pInputData, SEC_OMX_DATA *pOutputData)
 {
@@ -1177,31 +1103,8 @@ OMX_ERRORTYPE SEC_MFC_H264_Encode_Nonblock(OMX_COMPONENTTYPE *pOMXComponent, SEC
         pInputInfo->CPhyAddr = pVideoEnc->MFCEncInputBuffer[pVideoEnc->indexInputBuffer].CPhyAddr;
         pInputInfo->YVirAddr = pVideoEnc->MFCEncInputBuffer[pVideoEnc->indexInputBuffer].YVirAddr;
         pInputInfo->CVirAddr = pVideoEnc->MFCEncInputBuffer[pVideoEnc->indexInputBuffer].CVirAddr;
-        pVideoEnc->bCurrentInputNative = OMX_FALSE;
     } else {
         switch (pSECPort->portDefinition.format.video.eColorFormat) {
-#ifdef USE_METADATABUFFERTYPE
-        case OMX_COLOR_FormatAndroidOpaque:
-            if (pVideoEnc->bCurrentInputNative == OMX_TRUE) {
-                ret = SEC_MFC_H264_GetNativeInput(pInputData, &addrInfo);
-                if (ret != OMX_ErrorNone) {
-                    SEC_OSAL_Log(SEC_LOG_ERROR,
-                                 "Could not resolve native MFC input planes");
-                    ret = OMX_ErrorUndefined;
-                    goto EXIT;
-                }
-                pInputInfo->YPhyAddr = addrInfo.pAddrY;
-                pInputInfo->CPhyAddr = addrInfo.pAddrC;
-                pInputInfo->YVirAddr = NULL;
-                pInputInfo->CVirAddr = NULL;
-                break;
-            }
-            pInputInfo->YPhyAddr = pVideoEnc->MFCEncInputBuffer[pVideoEnc->indexInputBuffer].YPhyAddr;
-            pInputInfo->CPhyAddr = pVideoEnc->MFCEncInputBuffer[pVideoEnc->indexInputBuffer].CPhyAddr;
-            pInputInfo->YVirAddr = pVideoEnc->MFCEncInputBuffer[pVideoEnc->indexInputBuffer].YVirAddr;
-            pInputInfo->CVirAddr = pVideoEnc->MFCEncInputBuffer[pVideoEnc->indexInputBuffer].CVirAddr;
-            break;
-#endif
         case OMX_SEC_COLOR_FormatNV12TPhysicalAddress:
         case OMX_SEC_COLOR_FormatNV12LPhysicalAddress: {
 #ifndef USE_METADATABUFFERTYPE
@@ -1247,13 +1150,6 @@ OMX_ERRORTYPE SEC_MFC_H264_Encode_Nonblock(OMX_COMPONENTTYPE *pOMXComponent, SEC
         if (pVideoEnc->NBEncThread.bEncoderRun != OMX_FALSE) {
             SEC_OSAL_SemaphoreWait(pVideoEnc->NBEncThread.hEncFrameEnd);
             pVideoEnc->NBEncThread.bEncoderRun = OMX_FALSE;
-            if (pVideoEnc->pNativePendingInputBuffer != NULL) {
-                OMX_BUFFERHEADERTYPE *pendingBuffer =
-                        pVideoEnc->pNativePendingInputBuffer;
-                pVideoEnc->pNativePendingInputBuffer = NULL;
-                SEC_OMX_InputBufferReturnDirect(pOMXComponent,
-                                                pendingBuffer);
-            }
         }
 
         SEC_OSAL_SleepMillisec(0);
@@ -1405,28 +1301,6 @@ OMX_ERRORTYPE SEC_MFC_H264_Encode_Block(OMX_COMPONENTTYPE *pOMXComponent, SEC_OM
 
     pSECPort = &pSECComponent->pSECPort[INPUT_PORT_INDEX];
     switch (pSECPort->portDefinition.format.video.eColorFormat) {
-#ifdef USE_METADATABUFFERTYPE
-    case OMX_COLOR_FormatAndroidOpaque:
-        if (pVideoEnc->bCurrentInputNative == OMX_TRUE) {
-            returnCodec = SEC_MFC_H264_GetNativeInput(pInputData, &addrInfo);
-            if (returnCodec != OMX_ErrorNone) {
-                SEC_OSAL_Log(SEC_LOG_ERROR,
-                             "Could not resolve native MFC input planes");
-                ret = OMX_ErrorUndefined;
-                goto EXIT;
-            }
-            pInputInfo->YPhyAddr = addrInfo.pAddrY;
-            pInputInfo->CPhyAddr = addrInfo.pAddrC;
-            pInputInfo->YVirAddr = NULL;
-            pInputInfo->CVirAddr = NULL;
-            break;
-        }
-        pInputInfo->YPhyAddr = pVideoEnc->MFCEncInputBuffer[pVideoEnc->indexInputBuffer].YPhyAddr;
-        pInputInfo->CPhyAddr = pVideoEnc->MFCEncInputBuffer[pVideoEnc->indexInputBuffer].CPhyAddr;
-        pInputInfo->YVirAddr = pVideoEnc->MFCEncInputBuffer[pVideoEnc->indexInputBuffer].YVirAddr;
-        pInputInfo->CVirAddr = pVideoEnc->MFCEncInputBuffer[pVideoEnc->indexInputBuffer].CVirAddr;
-        break;
-#endif
     case OMX_SEC_COLOR_FormatNV12TPhysicalAddress:
     case OMX_SEC_COLOR_FormatNV12LPhysicalAddress: {
 #ifndef USE_METADATABUFFERTYPE
@@ -1452,10 +1326,17 @@ OMX_ERRORTYPE SEC_MFC_H264_Encode_Block(OMX_COMPONENTTYPE *pOMXComponent, SEC_OM
         pInputInfo->CPhyAddr = addrInfo.pAddrC;
         break;
     default:
-        pInputInfo->YPhyAddr = pVideoEnc->MFCEncInputBuffer[pVideoEnc->indexInputBuffer].YPhyAddr;
-        pInputInfo->CPhyAddr = pVideoEnc->MFCEncInputBuffer[pVideoEnc->indexInputBuffer].CPhyAddr;
-        pInputInfo->YVirAddr = pVideoEnc->MFCEncInputBuffer[pVideoEnc->indexInputBuffer].YVirAddr;
-        pInputInfo->CVirAddr = pVideoEnc->MFCEncInputBuffer[pVideoEnc->indexInputBuffer].CVirAddr;
+        if (pVideoEnc->bZeroCopyInput == OMX_TRUE) {
+            pInputInfo->YPhyAddr = pVideoEnc->zeroCopyAddr.pAddrY;
+            pInputInfo->CPhyAddr = pVideoEnc->zeroCopyAddr.pAddrC;
+            pInputInfo->YVirAddr = NULL;
+            pInputInfo->CVirAddr = NULL;
+        } else {
+            pInputInfo->YPhyAddr = pVideoEnc->MFCEncInputBuffer[pVideoEnc->indexInputBuffer].YPhyAddr;
+            pInputInfo->CPhyAddr = pVideoEnc->MFCEncInputBuffer[pVideoEnc->indexInputBuffer].CPhyAddr;
+            pInputInfo->YVirAddr = pVideoEnc->MFCEncInputBuffer[pVideoEnc->indexInputBuffer].YVirAddr;
+            pInputInfo->CVirAddr = pVideoEnc->MFCEncInputBuffer[pVideoEnc->indexInputBuffer].CVirAddr;
+        }
         break;
     }
 
@@ -1547,7 +1428,19 @@ OMX_ERRORTYPE SEC_MFC_H264Enc_bufferProcess(OMX_COMPONENTTYPE *pOMXComponent, SE
     }
 
 #ifdef NONBLOCK_MODE_PROCESS
-    ret = SEC_MFC_H264_Encode_Nonblock(pOMXComponent, pInputData, pOutputData);
+    {
+        SEC_OMX_VIDEOENC_COMPONENT *pVideoEnc =
+            (SEC_OMX_VIDEOENC_COMPONENT *)pSECComponent->hComponentHandle;
+        if (pVideoEnc->bZeroCopyInput == OMX_TRUE || pVideoEnc->bZeroCopyActive == OMX_TRUE) {
+            if (pVideoEnc->NBEncThread.bEncoderRun != OMX_FALSE) {
+                SEC_OSAL_SemaphoreWait(pVideoEnc->NBEncThread.hEncFrameEnd);
+                pVideoEnc->NBEncThread.bEncoderRun = OMX_FALSE;
+            }
+            ret = SEC_MFC_H264_Encode_Block(pOMXComponent, pInputData, pOutputData);
+        } else {
+            ret = SEC_MFC_H264_Encode_Nonblock(pOMXComponent, pInputData, pOutputData);
+        }
+    }
 #else
     ret = SEC_MFC_H264_Encode_Block(pOMXComponent, pInputData, pOutputData);
 #endif
@@ -1721,6 +1614,10 @@ OMX_ERRORTYPE SEC_OMX_ComponentDeinit(OMX_HANDLETYPE hComponent)
     }
     pOMXComponent = (OMX_COMPONENTTYPE *)hComponent;
     pSECComponent = (SEC_OMX_BASECOMPONENT *)pOMXComponent->pComponentPrivate;
+
+    ret = SEC_OMX_BaseComponent_ThreadStop(pOMXComponent);
+    if (ret != OMX_ErrorNone)
+        goto EXIT;
 
     SEC_OSAL_Free(pSECComponent->componentName);
     pSECComponent->componentName = NULL;

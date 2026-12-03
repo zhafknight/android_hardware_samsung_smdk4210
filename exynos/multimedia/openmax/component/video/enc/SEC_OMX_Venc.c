@@ -28,7 +28,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/resource.h>
+#include <hardware/gralloc.h>
+#include <OMX_Core.h>
+#include <media/openmax/OMX_IndexExt.h>
 #include "SEC_OMX_Macros.h"
 #include "SEC_OSAL_Event.h"
 #include "SEC_OMX_Venc.h"
@@ -39,8 +41,6 @@
 #include "SEC_OSAL_ETC.h"
 #include "color_space_convertor.h"
 
-#define SEC_OMX_ANDROID_PRIORITY_VIDEO (-10)
-
 #ifdef USE_STOREMETADATA
 #include "SEC_OSAL_Android.h"
 #endif
@@ -50,6 +50,7 @@
 #define SEC_LOG_OFF
 #include "SEC_OSAL_Log.h"
 
+#pragma clang diagnostic ignored "-Wimplicit-function-declaration"
 
 void SEC_UpdateFrameSize(OMX_COMPONENTTYPE *pOMXComponent)
 {
@@ -72,8 +73,11 @@ void SEC_UpdateFrameSize(OMX_COMPONENTTYPE *pOMXComponent)
         height = secOutputPort->portDefinition.format.video.nSliceHeight =
             secInputPort->portDefinition.format.video.nSliceHeight;
 
-        if (width && height)
-            secOutputPort->portDefinition.nBufferSize = (width * height * 3) / 2;
+        if (width && height) {
+            OMX_U32 rawSize = (width * height * 3) / 2;
+            secOutputPort->portDefinition.nBufferSize =
+                rawSize > (1024 * 1024) ? (1024 * 1024) : rawSize;
+        }
     }
 
   return ;
@@ -406,14 +410,14 @@ OMX_BOOL SEC_Check_BufferProcess_State(SEC_OMX_BASECOMPONENT *pSECComponent)
         return OMX_FALSE;
 }
 
-OMX_ERRORTYPE SEC_OMX_InputBufferReturnDirect(
-    OMX_COMPONENTTYPE *pOMXComponent,
-    OMX_BUFFERHEADERTYPE *bufferHeader)
+static OMX_ERRORTYPE SEC_InputBufferReturn(OMX_COMPONENTTYPE *pOMXComponent)
 {
     OMX_ERRORTYPE          ret = OMX_ErrorNone;
     SEC_OMX_BASECOMPONENT *pSECComponent = (SEC_OMX_BASECOMPONENT *)pOMXComponent->pComponentPrivate;
     SEC_OMX_BASEPORT      *secOMXInputPort = &pSECComponent->pSECPort[INPUT_PORT_INDEX];
     SEC_OMX_BASEPORT      *secOMXOutputPort = &pSECComponent->pSECPort[OUTPUT_PORT_INDEX];
+    SEC_OMX_DATABUFFER    *dataBuffer = &pSECComponent->secDataBuffer[INPUT_PORT_INDEX];
+    OMX_BUFFERHEADERTYPE  *bufferHeader = dataBuffer->bufferHeader;
 
     FunctionIn();
 
@@ -450,23 +454,6 @@ OMX_ERRORTYPE SEC_OMX_InputBufferReturnDirect(
         SEC_OSAL_SignalWait(pSECComponent->pauseEvent, DEF_MAX_WAIT_TIME);
         SEC_OSAL_SignalReset(pSECComponent->pauseEvent);
     }
-
-EXIT:
-    FunctionOut();
-
-    return ret;
-}
-
-static OMX_ERRORTYPE SEC_InputBufferReturn(OMX_COMPONENTTYPE *pOMXComponent)
-{
-    OMX_ERRORTYPE          ret = OMX_ErrorNone;
-    SEC_OMX_BASECOMPONENT *pSECComponent = (SEC_OMX_BASECOMPONENT *)pOMXComponent->pComponentPrivate;
-    SEC_OMX_DATABUFFER    *dataBuffer = &pSECComponent->secDataBuffer[INPUT_PORT_INDEX];
-
-    FunctionIn();
-
-    ret = SEC_OMX_InputBufferReturnDirect(pOMXComponent,
-                                           dataBuffer->bufferHeader);
 
     dataBuffer->dataValid     = OMX_FALSE;
     dataBuffer->dataLen       = 0;
@@ -641,24 +628,9 @@ static OMX_ERRORTYPE SEC_BufferReset(OMX_COMPONENTTYPE *pOMXComponent, OMX_U32 p
 {
     OMX_ERRORTYPE          ret = OMX_ErrorNone;
     SEC_OMX_BASECOMPONENT *pSECComponent = (SEC_OMX_BASECOMPONENT *)pOMXComponent->pComponentPrivate;
-    SEC_OMX_VIDEOENC_COMPONENT *pVideoEnc =
-            (SEC_OMX_VIDEOENC_COMPONENT *)pSECComponent->hComponentHandle;
     /* SEC_OMX_BASEPORT      *pSECPort = &pSECComponent->pSECPort[portIndex]; */
     SEC_OMX_DATABUFFER    *dataBuffer = &pSECComponent->secDataBuffer[portIndex];
     /* OMX_BUFFERHEADERTYPE  *bufferHeader = dataBuffer->bufferHeader; */
-
-    if (portIndex == INPUT_PORT_INDEX && pVideoEnc != NULL &&
-        pVideoEnc->pNativePendingInputBuffer != NULL) {
-        OMX_BUFFERHEADERTYPE *pendingBuffer =
-                pVideoEnc->pNativePendingInputBuffer;
-
-        if (pVideoEnc->NBEncThread.bEncoderRun != OMX_FALSE) {
-            SEC_OSAL_SemaphoreWait(pVideoEnc->NBEncThread.hEncFrameEnd);
-            pVideoEnc->NBEncThread.bEncoderRun = OMX_FALSE;
-        }
-        pVideoEnc->pNativePendingInputBuffer = NULL;
-        SEC_OMX_InputBufferReturnDirect(pOMXComponent, pendingBuffer);
-    }
 
     dataBuffer->dataValid     = OMX_FALSE;
     dataBuffer->dataLen       = 0;
@@ -705,18 +677,6 @@ OMX_BOOL SEC_Preprocessor_InputData(OMX_COMPONENTTYPE *pOMXComponent)
     OMX_BOOL               previousFrameEOF = OMX_FALSE;
 
     if (inputUseBuffer->dataValid == OMX_TRUE) {
-        if (inputUseBuffer->bufferHeader == NULL) {
-            SEC_OSAL_Log(SEC_LOG_ERROR,
-                         "Invalid OMX input ownership state: valid buffer has no header");
-            inputUseBuffer->dataValid = OMX_FALSE;
-            inputUseBuffer->dataLen = 0;
-            inputUseBuffer->remainDataLen = 0;
-            inputUseBuffer->usedDataLen = 0;
-            inputUseBuffer->nFlags = 0;
-            inputUseBuffer->timeStamp = 0;
-            SEC_DataReset(pOMXComponent, INPUT_PORT_INDEX);
-            return OMX_FALSE;
-        }
         checkInputStream = inputUseBuffer->bufferHeader->pBuffer + inputUseBuffer->usedDataLen;
         checkInputStreamLen = inputUseBuffer->remainDataLen;
 
@@ -727,7 +687,6 @@ OMX_BOOL SEC_Preprocessor_InputData(OMX_COMPONENTTYPE *pOMXComponent)
 
         if (inputData->dataLen == 0) {
             previousFrameEOF = OMX_TRUE;
-            pVideoEnc->bCurrentInputNative = OMX_FALSE;
         } else {
             previousFrameEOF = OMX_FALSE;
         }
@@ -761,6 +720,11 @@ OMX_BOOL SEC_Preprocessor_InputData(OMX_COMPONENTTYPE *pOMXComponent)
             case OMX_SEC_COLOR_FormatNV12LVirtualAddress:
                 oneFrameSize = ALIGN((ALIGN(width, 16) * ALIGN(height, 16)), 2048) + ALIGN((ALIGN(width, 16) * ALIGN(height >> 1, 8)), 2048);
                 break;
+#ifdef USE_METADATABUFFERTYPE
+            case OMX_COLOR_FormatAndroidOpaque:
+                oneFrameSize = checkInputStreamLen;
+                break;
+#endif
             default:
                 SEC_OSAL_Log(SEC_LOG_ERROR, "SEC_Preprocessor_InputData: eColorFormat is wrong");
                 break;
@@ -817,6 +781,7 @@ OMX_BOOL SEC_Preprocessor_InputData(OMX_COMPONENTTYPE *pOMXComponent)
                     SEC_OSAL_Log(SEC_LOG_TRACE, "width:%d, height:%d, Csize:%d", width, height, ALIGN_TO_8KB(ALIGN_TO_128B(width) * ALIGN_TO_32B(height / 2)));
 
                     if (pSECPort->bStoreMetaData == OMX_FALSE) {
+                        pVideoEnc->bZeroCopyInput = OMX_FALSE;
 
                         switch (pSECPort->portDefinition.format.video.eColorFormat) {
                         case OMX_COLOR_FormatYUV420Planar:
@@ -847,95 +812,106 @@ OMX_BOOL SEC_Preprocessor_InputData(OMX_COMPONENTTYPE *pOMXComponent)
                     }
 #ifdef USE_METADATABUFFERTYPE
                     else {
+                        pVideoEnc->bZeroCopyInput = OMX_FALSE;
                         if (pSECPort->portDefinition.format.video.eColorFormat == OMX_COLOR_FormatAndroidOpaque) {
                             OMX_PTR ppBuf[3] = { NULL, NULL, NULL };
-                            OMX_PTR physBuf[2] = { NULL, NULL };
+                            OMX_PTR physBuf[3] = { NULL, NULL, NULL };
                             OMX_PTR pOutBuffer = NULL;
-                            OMX_U8 *srcY = NULL;
-                            OMX_U8 *srcChroma = NULL;
-                            OMX_U8 *dstY = NULL;
-                            OMX_U8 *dstUV = NULL;
-                            OMX_U32 ySize = width * height;
-                            OMX_U32 chromaSize = ySize / 2;
-                            OMX_U32 i = 0;
-                            SEC_OSAL_ANB_FORMATTYPE anbFormat =
-                                    SEC_OSAL_ANB_FORMAT_UNKNOWN;
+                            OMX_U8 *dstY = (OMX_U8 *)pVideoEnc->MFCEncInputBuffer[pVideoEnc->indexInputBuffer].YVirAddr;
+                            OMX_U8 *dstUV = (OMX_U8 *)pVideoEnc->MFCEncInputBuffer[pVideoEnc->indexInputBuffer].CVirAddr;
+                            OMX_U8 *srcY;
+                            OMX_U8 *srcChroma;
+                            OMX_U32 stride = 0;
+                            OMX_U32 chromaOffset = 0;
+                            OMX_U32 row;
+                            OMX_U32 column;
+                            SEC_OSAL_ANB_FORMATTYPE anbFormat = SEC_OSAL_ANB_FORMAT_UNKNOWN;
                             OMX_ERRORTYPE metadataRet;
-                            OMX_ERRORTYPE formatRet;
-                            OMX_ERRORTYPE physRet;
+                            OMX_ERRORTYPE infoRet;
                             OMX_ERRORTYPE lockRet;
 
                             metadataRet = SEC_OSAL_GetInfoFromMetaData(inputData, ppBuf);
-                            if ((metadataRet != OMX_ErrorNone) || (ppBuf[0] == NULL)) {
+                            if (metadataRet != OMX_ErrorNone || ppBuf[0] == NULL) {
                                 SEC_OSAL_Log(SEC_LOG_ERROR,
                                              "Failed to obtain opaque input metadata");
                                 SEC_DataReset(pOMXComponent, INPUT_PORT_INDEX);
                                 return OMX_FALSE;
                             }
 
-                            formatRet = SEC_OSAL_GetANBFormatHandle(
-                                    (OMX_U32)ppBuf[0], &anbFormat);
-                            if (formatRet != OMX_ErrorNone) {
+                            infoRet = SEC_OSAL_GetANBInfoHandle((OMX_U32)ppBuf[0],
+                                                               &anbFormat,
+                                                               &stride,
+                                                               &chromaOffset);
+                            if (infoRet != OMX_ErrorNone || stride < width) {
                                 SEC_OSAL_Log(SEC_LOG_ERROR,
-                                             "Unsupported opaque input buffer format");
+                                             "Unsupported opaque input layout");
                                 SEC_DataReset(pOMXComponent, INPUT_PORT_INDEX);
                                 return OMX_FALSE;
                             }
 
-                            physRet = SEC_OSAL_GetPhysANBHandle(
-                                    (OMX_U32)ppBuf[0], physBuf);
-                            if (pVideoEnc->bNativeInputCapable == OMX_TRUE &&
-                                anbFormat == SEC_OSAL_ANB_FORMAT_NV12 &&
-                                physRet == OMX_ErrorNone &&
+                            /*
+                             * Zero-copy DMA fast path: Camera3/FIMC3 already writes
+                             * contiguous NV12 linear into ION with 4KB-aligned planes
+                             * (>= MFC5.1's 2KB alignment). Pass the physical Y/CbCr
+                             * addresses directly to MFC instead of CPU-copying 3MB/frame.
+                             */
+                            if (anbFormat == SEC_OSAL_ANB_FORMAT_NV12 &&
+                                stride == width &&
+                                chromaOffset >= stride * height &&
+                                SEC_OSAL_GetPhysANBHandle((OMX_U32)ppBuf[0], physBuf) == OMX_ErrorNone &&
                                 physBuf[0] != NULL && physBuf[1] != NULL &&
-                                (((OMX_U32)physBuf[0] & 0xffff) == 0) &&
-                                (((OMX_U32)physBuf[1] & 0x7ff) == 0)) {
-                                pVideoEnc->bCurrentInputNative = OMX_TRUE;
-                                if (pVideoEnc->bNativeInputLogged == OMX_FALSE) {
-                                    _SEC_OSAL_Log(SEC_LOG_WARNING, SEC_LOG_TAG,
-                                                  "Using native NV12 physical input for Exynos4 MFC");
-                                    pVideoEnc->bNativeInputLogged = OMX_TRUE;
-                                }
+                                ((((unsigned long)physBuf[0]) | ((unsigned long)physBuf[1])) & 0x7FFUL) == 0) {
+                                pVideoEnc->zeroCopyAddr.pAddrY = physBuf[0];
+                                pVideoEnc->zeroCopyAddr.pAddrC = physBuf[1];
+                                pVideoEnc->bZeroCopyInput = OMX_TRUE;
+                                pVideoEnc->bZeroCopyActive = OMX_TRUE;
                             } else {
-                                lockRet = SEC_OSAL_LockANBHandle(
-                                        (OMX_U32)ppBuf[0], width, height,
-                                        OMX_COLOR_FormatAndroidOpaque,
-                                        &pOutBuffer);
-                                if ((lockRet != OMX_ErrorNone) ||
-                                    (pOutBuffer == NULL)) {
+                                lockRet = SEC_OSAL_LockANBHandle((OMX_U32)ppBuf[0],
+                                                                width, height,
+                                                                OMX_COLOR_FormatAndroidOpaque,
+                                                                &pOutBuffer);
+                                if (lockRet != OMX_ErrorNone || pOutBuffer == NULL) {
                                     SEC_OSAL_Log(SEC_LOG_ERROR,
                                                  "Failed to lock opaque input buffer");
-                                    SEC_DataReset(pOMXComponent,
-                                                  INPUT_PORT_INDEX);
+                                    SEC_DataReset(pOMXComponent, INPUT_PORT_INDEX);
                                     return OMX_FALSE;
                                 }
 
-                                dstY = (OMX_U8 *)pVideoEnc->MFCEncInputBuffer[pVideoEnc->indexInputBuffer].YVirAddr;
-                                dstUV = (OMX_U8 *)pVideoEnc->MFCEncInputBuffer[pVideoEnc->indexInputBuffer].CVirAddr;
+                                srcY = (OMX_U8 *)pOutBuffer;
                                 if (anbFormat == SEC_OSAL_ANB_FORMAT_ABGR8888) {
-                                    csc_ABGR8888_to_YUV420SP_NEON(
-                                            dstY, dstUV, pOutBuffer,
-                                            width, height);
+                                    csc_ABGR8888_to_YUV420SP_NEON(dstY, dstUV,
+                                                                  srcY, width, height);
                                 } else {
-                                    srcY = (OMX_U8 *)pOutBuffer;
-                                    if (physRet == OMX_ErrorNone &&
-                                        (OMX_U32)physBuf[1] >
-                                                (OMX_U32)physBuf[0]) {
-                                        srcChroma = srcY +
-                                                ((OMX_U32)physBuf[1] -
-                                                 (OMX_U32)physBuf[0]);
-                                    } else {
-                                        srcChroma = srcY + ySize;
+                                    if (chromaOffset < stride * height) {
+                                        SEC_OSAL_Log(SEC_LOG_ERROR,
+                                                     "Invalid opaque YUV chroma offset");
+                                        SEC_OSAL_UnlockANBHandle((OMX_U32)ppBuf[0]);
+                                        SEC_DataReset(pOMXComponent, INPUT_PORT_INDEX);
+                                        return OMX_FALSE;
                                     }
-                                    SEC_OSAL_Memcpy(dstY, srcY, ySize);
-                                    if (anbFormat == SEC_OSAL_ANB_FORMAT_NV12) {
+                                    srcChroma = srcY + chromaOffset;
+                                    if (anbFormat == SEC_OSAL_ANB_FORMAT_NV12 &&
+                                        stride == width) {
+                                        SEC_OSAL_Memcpy(dstY, srcY, width * height);
                                         SEC_OSAL_Memcpy(dstUV, srcChroma,
-                                                        chromaSize);
+                                                        width * (height / 2));
                                     } else {
-                                        for (i = 0; i + 1 < chromaSize;
-                                             i += 2) {
-                                            dstUV[i] = srcChroma[i + 1];
-                                            dstUV[i + 1] = srcChroma[i];
+                                        for (row = 0; row < height; row++) {
+                                            SEC_OSAL_Memcpy(dstY + row * width,
+                                                            srcY + row * stride, width);
+                                        }
+                                        for (row = 0; row < height / 2; row++) {
+                                            OMX_U8 *srcRow = srcChroma + row * stride;
+                                            OMX_U8 *dstRow = dstUV + row * width;
+                                            if (anbFormat == SEC_OSAL_ANB_FORMAT_NV12) {
+                                                SEC_OSAL_Memcpy(dstRow, srcRow, width);
+                                            } else {
+                                                for (column = 0; column + 1 < width;
+                                                     column += 2) {
+                                                    dstRow[column] = srcRow[column + 1];
+                                                    dstRow[column + 1] = srcRow[column];
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -1092,12 +1068,6 @@ OMX_ERRORTYPE SEC_OMX_BufferProcess(OMX_HANDLETYPE hComponent)
 
     FunctionIn();
 
-    if (setpriority(PRIO_PROCESS, 0,
-                    SEC_OMX_ANDROID_PRIORITY_VIDEO) != 0) {
-        SEC_OSAL_Log(SEC_LOG_WARNING,
-                     "Could not set OMX video-buffer priority");
-    }
-
     while (!pSECComponent->bExitBufferProcessThread) {
         SEC_OSAL_SleepMillisec(0);
 
@@ -1144,55 +1114,25 @@ OMX_ERRORTYPE SEC_OMX_BufferProcess(OMX_HANDLETYPE hComponent)
                 SEC_OSAL_MutexLock(outputUseBuffer->bufferMutex);
                 ret = pSECComponent->sec_mfc_bufferProcess(pOMXComponent, inputData, outputData);
 
-                if (inputUseBuffer->remainDataLen == 0 &&
-                    ret == OMX_ErrorNone &&
-                    pVideoEnc->bCurrentInputNative == OMX_TRUE &&
-                    pVideoEnc->NBEncThread.bEncoderRun != OMX_FALSE) {
-                    if (pVideoEnc->pNativePendingInputBuffer == NULL) {
-                        pVideoEnc->pNativePendingInputBuffer =
-                                inputUseBuffer->bufferHeader;
-                        inputUseBuffer->dataValid = OMX_FALSE;
-                        inputUseBuffer->dataLen = 0;
-                        inputUseBuffer->remainDataLen = 0;
-                        inputUseBuffer->usedDataLen = 0;
-                        inputUseBuffer->bufferHeader = NULL;
-                        inputUseBuffer->nFlags = 0;
-                        inputUseBuffer->timeStamp = 0;
-                    } else {
-                        SEC_OSAL_Log(SEC_LOG_ERROR,
-                                     "Native MFC input ownership overlap");
-                        inputUseBuffer->dataValid =
-                                inputUseBuffer->bufferHeader != NULL
-                                ? OMX_TRUE : OMX_FALSE;
-                    }
-                } else if (inputUseBuffer->remainDataLen == 0 &&
-                           !(ret == OMX_ErrorInputDataEncodeYet &&
-                             pVideoEnc->bCurrentInputNative == OMX_TRUE)) {
+                if (inputUseBuffer->remainDataLen == 0 && ret != OMX_ErrorInputDataEncodeYet)
                     SEC_InputBufferReturn(pOMXComponent);
-                } else {
-                    inputUseBuffer->dataValid =
-                            inputUseBuffer->bufferHeader != NULL
-                            ? OMX_TRUE : OMX_FALSE;
-                }
+                else
+                    inputUseBuffer->dataValid = OMX_TRUE;
 
                 SEC_OSAL_MutexUnlock(outputUseBuffer->bufferMutex);
                 SEC_OSAL_MutexUnlock(inputUseBuffer->bufferMutex);
 
                 if (ret == OMX_ErrorInputDataEncodeYet)
                     pSECComponent->reInputData = OMX_TRUE;
-                else {
+                else
                     pSECComponent->reInputData = OMX_FALSE;
-                    pVideoEnc->bCurrentInputNative = OMX_FALSE;
-                }
             }
 
             SEC_OSAL_MutexLock(outputUseBuffer->bufferMutex);
-
             if (SEC_Postprocess_OutputData(pOMXComponent) == OMX_FALSE)
                 pSECComponent->remainOutputData = OMX_TRUE;
             else
                 pSECComponent->remainOutputData = OMX_FALSE;
-
             SEC_OSAL_MutexUnlock(outputUseBuffer->bufferMutex);
         }
     }
@@ -1242,6 +1182,15 @@ OMX_ERRORTYPE SEC_OMX_VideoEncodeGetParameter(
     }
 
     switch (nParamIndex) {
+    case OMX_IndexParamConsumerUsageBits:
+    {
+        // AndroidOpaque input arrives through GraphicBufferSource.  This
+        // encoder reads pixels on the CPU before converting them for MFC;
+        // advertise that access before BufferQueue allocates its buffers.
+        *(OMX_U32 *)ComponentParameterStructure = GRALLOC_USAGE_SW_READ_OFTEN;
+        ret = OMX_ErrorNone;
+    }
+        break;
     case OMX_IndexParamVideoInit:
     {
         OMX_PORT_PARAM_TYPE *portParam = (OMX_PORT_PARAM_TYPE *)ComponentParameterStructure;
