@@ -28,16 +28,10 @@
 #ifndef GRALLOC_PRIV_H_
 #define GRALLOC_PRIV_H_
 
-/* Samsung Exynos4 private gralloc usage extensions */
-#define GRALLOC_USAGE_PRIVATE_NONECACHE 0x00800000U
-#define GRALLOC_USAGE_HW_FIMC1          0x01000000U
-#define GRALLOC_USAGE_HW_ION            0x02000000U
-#define GRALLOC_USAGE_YUV_ADDR          0x04000000U
-#define GRALLOC_USAGE_CAMERA            0x08000000U
-#define GRALLOC_USAGE_HWC_HWOVERLAY     0x20000000U
-#define GRALLOC_USAGE_CAMERA3_CONTIGUOUS 0x40000000U
+#include "gralloc_usage.h"
 
 #include <stdint.h>
+#include <unistd.h>
 #include <pthread.h>
 #include <errno.h>
 #include <linux/fb.h>
@@ -152,13 +146,13 @@ struct private_handle_t {
     unsigned int uoffset;
     unsigned int voffset;
 
-    /* Following members are for ION memory only */
+    /*
+     * The native handle ABI ends at ion_client: one fd followed by 21 ints.
+     * ion_memory is process-local allocator state and must never be read from
+     * a handle received over Binder, where storage stops at ion_client.
+     */
     int     ion_client;
     void   *ion_memory;
-
-    uint64_t backing_store;
-    uint64_t producer_usage;
-    uint64_t consumer_usage;
 
 #ifdef __cplusplus
     static const int sNumInts = 21;
@@ -188,10 +182,7 @@ struct private_handle_t {
     uoffset(0),
     voffset(0),
     ion_client(0),
-    ion_memory(NULL),
-    backing_store(0),
-    producer_usage(0),
-    consumer_usage(0)
+    ion_memory(NULL)
     {
         version = sizeof(native_handle);
         numFds = sNumFds;
@@ -223,10 +214,7 @@ struct private_handle_t {
     uoffset(0),
     voffset(0),
     ion_client(0),
-    ion_memory(NULL),
-    backing_store(0),
-    producer_usage(0),
-    consumer_usage(0)
+    ion_memory(NULL)
     {
         version = sizeof(native_handle);
         numFds = sNumFds;
