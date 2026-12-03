@@ -2,11 +2,6 @@ LOCAL_PATH := $(call my-dir)
 
 include $(CLEAR_VARS)
 
-LOCAL_COPY_HEADERS_TO := libsecmm
-LOCAL_EXPORT_C_INCLUDE_DIRS := \
-	color_space_convertor.h \
-	csc_fimc.h
-
 LOCAL_MODULE_TAGS := optional
 
 LOCAL_SRC_FILES := \
@@ -21,6 +16,7 @@ LOCAL_SRC_FILES := \
 	csc_fimc.cpp
 
 LOCAL_C_INCLUDES := \
+	$(LOCAL_PATH)/include \
 	$(TOP)/$(TARGET_OMX_PATH)/include/khronos \
 	$(TOP)/$(TARGET_OMX_PATH)/include/sec \
 	$(TOP)/$(TARGET_HAL_PATH)/include \
@@ -41,7 +37,12 @@ LOCAL_CFLAGS :=
 LOCAL_ARM_MODE := arm
 
 LOCAL_STATIC_LIBRARIES :=
-LOCAL_SHARED_LIBRARIES := liblog libfimc libhwconverter
-LOCAL_HEADER_LIBRARIES := libutils_headers
+LOCAL_SHARED_LIBRARIES := liblog libfimc libhwconverter libutils
 
 include $(BUILD_STATIC_LIBRARY)
+
+include $(CLEAR_VARS)
+LOCAL_MODULE := libseccscapi_headers
+LOCAL_VENDOR_MODULE := true
+LOCAL_EXPORT_C_INCLUDE_DIRS := $(LOCAL_PATH)/include $(LOCAL_PATH)
+include $(BUILD_HEADER_LIBRARY)
