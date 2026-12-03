@@ -163,9 +163,8 @@ static bool supports_fimc(const hwc_layer_1_t &layer)
 {
     private_handle_t *handle = private_handle_t::dynamicCast(layer.handle);
 
-/* TODO: look in kernel for min/max size */
-
-    return format_is_supported_by_fimc(handle->format);
+    return handle != NULL && handle->paddr != 0 &&
+           format_is_supported_by_fimc(handle->format);
 }
 
 static bool format_is_supported(int format)
@@ -218,12 +217,12 @@ static enum gsc_map_t::mode layer_requires_process(hwc_layer_1_t &layer)
         break;
 
     case gsc_map_t::FIMC:
-        if (is_scaled(layer)) {
-            // FIMC _should_ be able to do scaling
-            // but it doesn't seem to work well.
-            // Disable it for now.
-            mode = gsc_map_t::NONE;
-        }
+        /*
+         * The Exynos FIMC output driver programs its scaler from the source
+         * crop and destination window. Keeping scaled YUV on FIMC is vital:
+         * video normally has to be fitted to the 1280x800 panel, and sending
+         * it back to GLES makes Mali perform conversion and scaling at 60 Hz.
+         */
         break;
 
     default:
@@ -324,6 +323,70 @@ bool is_overlay_supported(struct hwc_context_t *ctx, hwc_layer_1_t &layer, size_
     return result;
 }
 
+bool is_overlay_supported_new(struct hwc_context_t *ctx, hwc_layer_1_t &layer, size_t i)
+{
+    enum gsc_map_t::mode mode;
+
+    if (layer.flags & HWC_SKIP_LAYER) {
+        ALOGV("\tlayer %u: skipping", i);
+        return false;
+    }
+
+    if (!layer.planeAlpha) {
+        ALOGV("%s: \tlayer %u planeAlpha(%d)", __FUNCTION__, i, layer.planeAlpha);
+        return false;
+    }
+
+    private_handle_t *handle = (private_handle_t *) layer.handle;
+
+    if (!handle) {
+        ALOGV("\tlayer %u: handle is NULL", i);
+        return false;
+    }
+
+    mode = layer_requires_process(layer);
+    ALOGV("%s layer_requires_process() mode=%d", __FUNCTION__, (int) mode);
+
+    switch (mode) {
+    case gsc_map_t::FIMG:
+        if (!supports_fimg(layer)) {
+            ALOGV("\tlayer %u: FIMG required but not supported", i);
+            return false;
+        }
+        break;
+
+    case gsc_map_t::FIMC:
+        if (!supports_fimc(layer)) {
+            ALOGV("\tlayer %u: FIMG required but not supported", i);
+            return false;
+        }
+        break;
+
+    default:
+        if (!format_is_supported(handle->format) || is_transformed(layer) || is_scaled(layer) || !is_contiguous(layer)
+				|| !is_x_aligned(layer)) {
+            ALOGV("\tlayer %u: pixel format %u not supported: format=%d, is_transformed=%d, is_scaled=%d, is_contiguous=%d, is_x_aligned=%d", i, handle->format, format_is_supported(handle->format), is_transformed(layer), is_scaled(layer), is_contiguous(layer), is_x_aligned(layer));
+            return false;
+        }
+    }
+
+    if (visible_width(ctx, layer) < BURSTLEN_BYTES) {
+        ALOGV("\tlayer %u: visible area is too narrow", i);
+        return false;
+    }
+    if (!blending_is_supported(layer.blending)) {
+        ALOGV("\tlayer %u: blending %d not supported", i, layer.blending);
+        return false;
+    }
+    if (UNLIKELY(is_offscreen(ctx, layer))) {
+        ALOGV("\tlayer %u: off-screen", i);
+        return false;
+    }
+
+    ALOGV("%s: return true", __FUNCTION__);
+    return true;
+}
+
 void determineSupportedOverlays(hwc_context_t *ctx, hwc_display_contents_1_t *contents)
 {
     // spammy
@@ -357,7 +420,7 @@ void determineSupportedOverlays(hwc_context_t *ctx, hwc_display_contents_1_t *co
             continue;
         }
 
-        if (is_overlay_supported(ctx, contents->hwLayers[i], i) && !ctx->force_fb) {
+        if (ctx->is_overlay_supported(ctx, contents->hwLayers[i], i) && !ctx->force_fb) {
             ALOGV("\tlayer %u: overlay supported", i);
             layer.compositionType = HWC_OVERLAY;
             continue;
@@ -846,10 +909,10 @@ static int perform_fimc(hwc_context_t *ctx, const hwc_layer_1_t &layer, struct h
 
     if (rotate == 90 || rotate == 270) {
         w = HEIGHT(layer.displayFrame);
-        h = EXYNOS4_ALIGN(WIDTH(layer.displayFrame), 16);
+        h = WIDTH(layer.displayFrame);
     } else {
         w = WIDTH(layer.displayFrame);
-        h = EXYNOS4_ALIGN(HEIGHT(layer.displayFrame), 16);
+        h = HEIGHT(layer.displayFrame);
     }
 
     ret = v4l2_s_fbuf(ctx, (void *)dst_addr, w, h, V4L2_PIX_FMT_RGB32);
@@ -1402,7 +1465,14 @@ static void hwc_dump(struct hwc_composer_device_1* dev, char *buff, int buff_len
     }
 
     ctx->multi_fimg = property_get_int32("persist.sys.hwc.multi_fimg", 0);
-    strlcpy(buff, tmp.c_str( ), buff_len);
+
+    ctx->use_new_composition_decision = property_get_int32("debug.hwc.use_new_composition_decision", 0);
+    if (ctx->use_new_composition_decision)
+        ctx->is_overlay_supported = is_overlay_supported_new;
+    else
+        ctx->is_overlay_supported = is_overlay_supported;
+
+    strlcpy(buff, tmp.c_str(), buff_len);
 }
 
 /*****************************************************************************/
@@ -1465,6 +1535,12 @@ static int hwc_device_open(const struct hw_module_t* module, const char* name,
 
         property_get("persist.sys.hwc.multi_fimg", value, "0");
         dev->multi_fimg = atoi(value);
+
+        property_get("debug.hwc.use_new_composition_decision", value, "0");
+        dev->use_new_composition_decision = atoi(value);
+        dev->is_overlay_supported = is_overlay_supported;
+        if (dev->use_new_composition_decision)
+            dev->is_overlay_supported = is_overlay_supported_new;
 
         // Init Vsync
         init_vsync_thread(dev);
