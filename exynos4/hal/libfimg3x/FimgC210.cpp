@@ -25,6 +25,7 @@
 #include <utils/Log.h>
 
 #include "FimgC210.h"
+#pragma clang diagnostic ignored "-Wunreachable-code-loop-increment"
 
 namespace android
 {
@@ -64,8 +65,7 @@ FimgApi * FimgC210::CreateInstance()
     FimgApi * ptrFimg = NULL;
 
     // Using List like RingBuffer...
-    int i = m_curFimgC210Index;
-    if (i < NUMBER_FIMG_LIST) {
+    for(int i = m_curFimgC210Index; i < NUMBER_FIMG_LIST; i++) {
         if(m_ptrFimgApiList[i] == NULL)
             m_ptrFimgApiList[i] = new FimgC210;
 

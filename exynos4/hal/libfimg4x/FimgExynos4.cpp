@@ -20,6 +20,7 @@
 #pragma clang diagnostic ignored "-Wunused-parameter"
 #pragma clang diagnostic ignored "-Wmismatched-tags"
 #pragma clang diagnostic ignored "-Wunused-variable"
+#pragma clang diagnostic ignored "-Wunreachable-code-loop-increment"
 
 #define LOG_NDEBUG 0
 #define LOG_TAG "FimgExynos4"
@@ -62,8 +63,7 @@ FimgApi *FimgV4x::CreateInstance()
 
     FimgApi *ptrFimg = NULL;
 
-//    for(unsigned int i = m_curFimgV4xIndex; i < NUMBER_FIMG_LIST; i++) {
-    unsigned int i = 0;
+    for(unsigned int i = m_curFimgV4xIndex; i < NUMBER_FIMG_LIST; i++) {
         if (m_ptrFimgApiList[i] == NULL)
             m_ptrFimgApiList[i] = new FimgV4x;
 
@@ -83,7 +83,7 @@ FimgApi *FimgV4x::CreateInstance()
 
         ptrFimg = m_ptrFimgApiList[i];
         goto CreateInstance_End;
-//    }
+    }
 
 CreateInstance_End :
 
@@ -339,5 +339,14 @@ extern "C" void destroyFimgApi(FimgApi * ptrFimgApi)
 {
     // Dont' call DestroyInstance.
 }
+
+/*
+extern "C" bool compromiseFimgApi(struct compromise_param * param)
+{
+    if ((param->clipW * param->clipH) < comp_value[param->src_fmt][param->dst_fmt][param->isScaling][param->isFilter][param->isSrcOver])
+        return false;
+    return true;
+}
+*/
 
 }; // namespace android
