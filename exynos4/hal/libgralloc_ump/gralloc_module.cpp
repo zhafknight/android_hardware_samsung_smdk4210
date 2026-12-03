@@ -48,6 +48,7 @@
 #include "gralloc_priv.h"
 #include "alloc_device.h"
 #include "framebuffer_device.h"
+#include "sec_format.h"
 
 #include "ump.h"
 #include "ump_ref_drv.h"
@@ -366,15 +367,6 @@ static int gralloc_register_buffer(gralloc_module_t const* module, buffer_handle
 
     /* if this handle was created in this process, then we keep it as is. */
     private_handle_t* hnd = (private_handle_t*)handle;
-    const bool imported = (hnd->pid != getpid());
-
-    if (imported) {
-        hnd->base = 0;
-        hnd->lockState = 0;
-        hnd->writeOwner = 0;
-        hnd->ump_mem_handle = (int)UMP_INVALID_MEMORY_HANDLE;
-        hnd->ion_client = 0;
-    }
 
     ALOGD_IF(debug_level > 1, "%s: ump_id:%d", __func__, hnd->ump_id);
     ALOGD_IF(debug_level > 0, "%s flags=%x", __func__, hnd->flags);
@@ -447,6 +439,7 @@ sd
                 /* hnd->lockState = private_handle_t::LOCK_STATE_MAPPED; not in stock */
                 hnd->writeOwner = 0;
                 hnd->lockState = 0;
+
                 pthread_mutex_unlock(&s_map_lock);
                 return 0;
             } else {
@@ -645,10 +638,9 @@ static private_handle_t* clone_private_handle(private_handle_t* hnd) {
     result->uoffset = hnd->uoffset;
     result->voffset = hnd->voffset;
     result->ion_client = hnd->ion_client;
+    // ion_memory is allocator-process state outside the 21-word wire ABI.
+    // The source may be an imported handle with no storage for that field.
     result->ion_memory = NULL;
-    result->backing_store = (uint32_t)hnd->ump_id;
-    result->producer_usage = (uint32_t)hnd->usage;
-    result->consumer_usage = (uint32_t)hnd->usage;
     return result;
 }
 
@@ -718,13 +710,29 @@ static int gralloc_lock(buffer_handle_t handle, int usage, int l, int t, int w, 
 int getYUVPlaneInfo(private_handle_t* hnd, struct android_ycbcr* ycbcr)
 {
     int err = 0;
-    unsigned int ystride, cstride;
     memset(ycbcr->reserved, 0, sizeof(ycbcr->reserved));
 
     // Get the chroma offsets from the handle width/height. We take advantage
     // of the fact the width _is_ the stride
     switch (hnd->format) {
-        // Planar YV12.
+        case HAL_PIXEL_FORMAT_YCbCr_420_888:
+        case HAL_PIXEL_FORMAT_YCrCb_420_SP:
+            ycbcr->ystride = EXYNOS4_ALIGN(hnd->width, 16);
+            ycbcr->cstride = ycbcr->ystride;
+            ycbcr->y = (void*)hnd->base;
+            ycbcr->cr = (void*)(hnd->base + hnd->uoffset);
+            ycbcr->cb = (void*)(hnd->base + hnd->uoffset + 1);
+            ycbcr->chroma_step = 2;
+        break;
+        case HAL_PIXEL_FORMAT_YCbCr_420_SP:
+            ycbcr->ystride = EXYNOS4_ALIGN(hnd->width, 16);
+            ycbcr->cstride = ycbcr->ystride;
+            ycbcr->y = (void*)hnd->base;
+            ycbcr->cb = (void*)(hnd->base + hnd->uoffset);
+            ycbcr->cr = (void*)(hnd->base + hnd->uoffset + 1);
+            ycbcr->chroma_step = 2;
+        break;
+        //Planar
         case HAL_PIXEL_FORMAT_YV12:
             ycbcr->cstride = EXYNOS4_ALIGN(hnd->width, 16) / 2;
             ycbcr->ystride = EXYNOS4_ALIGN(hnd->width, 16);
@@ -732,25 +740,12 @@ int getYUVPlaneInfo(private_handle_t* hnd, struct android_ycbcr* ycbcr)
             ycbcr->cr = (void*)(hnd->base + hnd->uoffset);
             ycbcr->cb = (void*)(hnd->base + hnd->uoffset + hnd->voffset);
             ycbcr->chroma_step = 1;
-            break;
-
-        // The Exynos4 allocator stores flexible YUV analysis buffers as an
-        // aligned NV21 image: Y followed by interleaved VU chroma.
-        case HAL_PIXEL_FORMAT_YCbCr_420_888:
-        case HAL_PIXEL_FORMAT_YCrCb_420_SP:
-            ycbcr->ystride = hnd->stride > 0
-                    ? hnd->stride : EXYNOS4_ALIGN(hnd->width, 16);
-            ycbcr->cstride = ycbcr->ystride;
-            ycbcr->y = (void*)hnd->base;
-            ycbcr->cr = (void*)(hnd->base + hnd->uoffset);
-            ycbcr->cb = (void*)(hnd->base + hnd->uoffset + 1);
-            ycbcr->chroma_step = 2;
-            break;
-
+        break;
         default:
-            ALOGD("%s: Invalid format passed: 0x%x", __FUNCTION__,
-                    hnd->format);
-            err = -EINVAL;
+        ALOGD("%s: Invalid format passed: 0x%x", __FUNCTION__,
+                hnd->format);
+
+        err = -EINVAL;
     }
 
     return err;
@@ -911,7 +906,7 @@ static int gralloc_perform(struct gralloc_module_t const* module,
 {
     int res = -EINVAL;
     va_list args;
-    if(!module)
+    if (!module)
         return res;
 
     va_start(args, operation);
@@ -919,24 +914,12 @@ static int gralloc_perform(struct gralloc_module_t const* module,
         case GRALLOC1_ADAPTER_PERFORM_GET_REAL_MODULE_API_VERSION_MINOR:
             {
                 auto outMinorVersion = va_arg(args, int*);
-                if (outMinorVersion == NULL)
+                if (!outMinorVersion)
                     break;
                 *outMinorVersion = 0;
                 res = 0;
                 ALOGV("%s: GRALLOC1_ADAPTER_PERFORM_GET_REAL_MODULE_API_VERSION_MINOR %d",
                     __func__, *outMinorVersion);
-            } break;
-        case GRALLOC1_ADAPTER_PERFORM_SET_USAGES:
-            {
-                auto hnd =  va_arg(args, private_handle_t*);
-                auto producerUsage = va_arg(args, int);
-                auto consumerUsage = va_arg(args, int);
-                if (private_handle_t::validate(hnd) < 0)
-                    break;
-                hnd->usage = producerUsage | consumerUsage;
-                res = 0;
-                ALOGV("%s: (%p) GRALLOC1_ADAPTER_PERFORM_SET_USAGES p:0x%08x c:0x%08x", __func__,
-                    hnd, producerUsage, consumerUsage);
             } break;
 
         case GRALLOC1_ADAPTER_PERFORM_GET_DIMENSIONS:
@@ -945,7 +928,7 @@ static int gralloc_perform(struct gralloc_module_t const* module,
                 auto outWidth = va_arg(args, int*);
                 auto outHeight = va_arg(args, int*);
                 if (private_handle_t::validate(hnd) < 0 ||
-                    outWidth == NULL || outHeight == NULL)
+                        !outWidth || !outHeight)
                     break;
                 *outWidth = hnd->width;
                 *outHeight = hnd->height;
@@ -958,7 +941,7 @@ static int gralloc_perform(struct gralloc_module_t const* module,
             {
                 auto hnd =  va_arg(args, private_handle_t*);
                 auto outFormat = va_arg(args, int*);
-                if (private_handle_t::validate(hnd) < 0 || outFormat == NULL)
+                if (private_handle_t::validate(hnd) < 0 || !outFormat)
                     break;
                 *outFormat = hnd->format;
                 res = 0;
@@ -966,26 +949,15 @@ static int gralloc_perform(struct gralloc_module_t const* module,
                     hnd, *outFormat);
             } break;
 
-        case GRALLOC1_ADAPTER_PERFORM_GET_PRODUCER_USAGE:
+        case GRALLOC1_ADAPTER_PERFORM_GET_USAGE:
             {
                 auto hnd =  va_arg(args, private_handle_t*);
                 auto outUsage = va_arg(args, int*);
-                if (private_handle_t::validate(hnd) < 0 || outUsage == NULL)
+                if (private_handle_t::validate(hnd) < 0 || !outUsage)
                     break;
                 *outUsage = hnd->usage;
                 res = 0;
-                ALOGV("%s: (%p) GRALLOC1_ADAPTER_PERFORM_GET_PRODUCER_USAGE 0x%08x", __func__,
-                    hnd, *outUsage);
-            } break;
-        case GRALLOC1_ADAPTER_PERFORM_GET_CONSUMER_USAGE:
-            {
-                auto hnd =  va_arg(args, private_handle_t*);
-                auto outUsage = va_arg(args, int*);
-                if (private_handle_t::validate(hnd) < 0 || outUsage == NULL)
-                    break;
-                *outUsage = hnd->usage;
-                res = 0;
-                ALOGV("%s: (%p) GRALLOC1_ADAPTER_PERFORM_GET_CONSUMER_USAGE 0x%08x", __func__,
+                ALOGV("%s: (%p) GRALLOC1_ADAPTER_PERFORM_GET_USAGE 0x%08x", __func__,
                     hnd, *outUsage);
             } break;
 
@@ -993,14 +965,17 @@ static int gralloc_perform(struct gralloc_module_t const* module,
             {
                 auto hnd =  va_arg(args, private_handle_t*);
                 auto outBackingStore = va_arg(args, uint64_t*);
-                if (private_handle_t::validate(hnd) < 0 ||
-                    outBackingStore == NULL)
+                if (private_handle_t::validate(hnd) < 0 || !outBackingStore)
                     break;
-                if ((hnd->flags & private_handle_t::PRIV_FLAGS_USES_UMP) &&
-                    hnd->ump_id != (int)UMP_INVALID_SECURE_ID)
+
+                // The UMP secure id is part of the legacy wire ABI and is
+                // stable when a native handle is duplicated across Binder.
+                if (hnd->ump_id != (int)UMP_INVALID_SECURE_ID) {
                     *outBackingStore = (uint32_t)hnd->ump_id;
-                else
-                    *outBackingStore = (uint32_t)hnd->paddr;
+                } else {
+                    *outBackingStore = ((uint64_t)(uint32_t)hnd->paddr << 32) |
+                            (uint32_t)hnd->offset;
+                }
                 res = 0;
                 ALOGV("%s: (%p) GRALLOC1_ADAPTER_PERFORM_GET_BACKING_STORE %llu", __func__,
                     hnd, *outBackingStore);
@@ -1011,8 +986,7 @@ static int gralloc_perform(struct gralloc_module_t const* module,
                 auto hnd =  va_arg(args, private_handle_t*);
                 auto outNumFlexPlanes = va_arg(args, int*);
 
-                if (private_handle_t::validate(hnd) < 0 ||
-                    outNumFlexPlanes == NULL)
+                if (private_handle_t::validate(hnd) < 0 || !outNumFlexPlanes)
                     break;
                 // for simpilicity
                 *outNumFlexPlanes = 4;
@@ -1025,9 +999,9 @@ static int gralloc_perform(struct gralloc_module_t const* module,
             {
                 auto hnd =  va_arg(args, private_handle_t*);
                 auto outStride = va_arg(args, int*);
-                if (private_handle_t::validate(hnd) < 0 || outStride == NULL)
+                if (private_handle_t::validate(hnd) < 0 || !outStride)
                     break;
-                *outStride = hnd->width;
+                *outStride = hnd->stride;
                 res = 0;
                 ALOGV("%s: (%p) GRALLOC1_ADAPTER_PERFORM_GET_STRIDE %d", __func__,
                     hnd, *outStride);
@@ -1045,7 +1019,7 @@ static int gralloc_perform(struct gralloc_module_t const* module,
                 auto acquireFence = va_arg(args, int);
                 (void) acquireFence;
 
-                if (private_handle_t::validate(hnd) < 0 || outLayout == NULL)
+                if (private_handle_t::validate(hnd) < 0 || !outLayout)
                     break;
 
                 ALOGV("%s: (%p) GRALLOC1_ADAPTER_PERFORM_LOCK_FLEX", __func__, hnd);
@@ -1110,7 +1084,7 @@ struct private_module_t HAL_MODULE_INFO_SYM =
         unlock: gralloc_unlock,
 //        getphys: gralloc_getphys,
         perform: gralloc_perform,
-        lock_ycbcr: gralloc_lock_ycbcr,
+        lock_ycbcr: NULL,
     },
     framebuffer: NULL,
     flags: 0,

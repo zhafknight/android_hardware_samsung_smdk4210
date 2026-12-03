@@ -392,7 +392,7 @@ static int gralloc_alloc_buffer(alloc_device_t* dev, size_t size, int usage,
                     if (hnd->flags & private_handle_t::PRIV_FLAGS_USES_UMP) {
                         ALOGD_IF(debug_partial_flush > 0,
                             "%s: PARTIAL_FLUSH ump_id:%d === BEGIN === ump_mem_handle:%08x flags=%x usage=%x count:%d backingstore:%d",
-                            __func__, hnd->ump_id, hnd->ump_mem_handle, hnd->flags, hnd->usage, count_rect(hnd->ump_id), hnd->backing_store);
+                            __func__, hnd->ump_id, hnd->ump_mem_handle, hnd->flags, hnd->usage, count_rect(hnd->ump_id), hnd->ump_id);
                         if (debug_partial_flush > 0)
                             dump_rect();
 
@@ -402,18 +402,17 @@ static int gralloc_alloc_buffer(alloc_device_t* dev, size_t size, int usage,
                         psRect->stride = stride_raw;
                         ALOGD_IF(debug_partial_flush > 0,
                             "%s: PARTIAL_FLUSH ump_id:%d === insert_rect_last === ump_mem_handle:%08x flags=%x usage=%x count:%d backingstore:%d",
-                            __func__, hnd->ump_id, hnd->ump_mem_handle, hnd->flags, hnd->usage, count_rect(hnd->ump_id), hnd->backing_store);
+                            __func__, hnd->ump_id, hnd->ump_mem_handle, hnd->flags, hnd->usage, count_rect(hnd->ump_id), hnd->ump_id);
                         insert_rect_last(psRect);
 
                         if (debug_partial_flush > 0)
                             dump_rect();
                         ALOGD_IF(debug_partial_flush > 0,
                             "%s: PARTIAL_FLUSH ump_id:%d === END === ump_mem_handle:%08x flags=%x usage=%x count:%d backingstore:%d",
-                            __func__, hnd->ump_id, hnd->ump_mem_handle, hnd->flags, hnd->usage, count_rect(hnd->ump_id), hnd->backing_store);
+                            __func__, hnd->ump_id, hnd->ump_mem_handle, hnd->flags, hnd->usage, count_rect(hnd->ump_id), hnd->ump_id);
                     }
 #endif
 
-                    hnd->backing_store = ump_id;
                     hnd->format = format;
                     hnd->usage = usage;
                     hnd->width = w;
@@ -539,7 +538,6 @@ static int gralloc_alloc_framebuffer_locked(alloc_device_t* dev, size_t size, in
     hnd->width = w;
     hnd->height = h;
     hnd->bpp = bpp;
-    hnd->backing_store = 0;
     hnd->paddr = l_paddr;
     hnd->stride = stride;
 
@@ -583,6 +581,19 @@ static int alloc_device_alloc(alloc_device_t* dev, int w, int h, int format,
                          : HAL_PIXEL_FORMAT_YCrCb_420_SP;
         ALOGI("%s resolving camera IMPLEMENTATION_DEFINED %dx%d usage=0x%x to %s",
               __func__, w, h, l_usage, encoder ? "NV12" : "NV21");
+    }
+
+    const bool cameraYuv =
+            (l_usage & GRALLOC_USAGE_HW_CAMERA_WRITE) &&
+            (format == HAL_PIXEL_FORMAT_YCbCr_420_888 ||
+             format == HAL_PIXEL_FORMAT_YCbCr_420_SP ||
+             format == HAL_PIXEL_FORMAT_YCrCb_420_SP ||
+             format == HAL_PIXEL_FORMAT_YCbCr_420_P ||
+             format == HAL_PIXEL_FORMAT_YV12);
+    if (cameraYuv) {
+        // FIMC consumes physical addresses and does not perform CPU cache sync.
+        l_usage |= GRALLOC_USAGE_CAMERA3_CONTIGUOUS |
+                   GRALLOC_USAGE_PRIVATE_NONECACHE;
     }
 
     size_t size = 0;
@@ -647,7 +658,7 @@ static int alloc_device_alloc(alloc_device_t* dev, int w, int h, int format,
                        GRALLOC_USAGE_PRIVATE_NONECACHE;
             l_usage &= ~(GRALLOC_USAGE_SW_READ_MASK |
                          GRALLOC_USAGE_SW_WRITE_MASK);
-            ALOGD("%s using MFC-aligned non-cacheable ION %s for camera video",
+            ALOGD("%s using FIMC-compatible non-cacheable ION %s for camera video",
                   __func__, format == HAL_PIXEL_FORMAT_YCbCr_420_SP
                           ? "NV12" : "NV21");
         }
@@ -669,7 +680,10 @@ static int alloc_device_alloc(alloc_device_t* dev, int w, int h, int format,
                 ALOGD("%s added usage GRALLOC_USAGE_HW_ION because of format\n", __func__);
             }
 
-            if (!encoderYuv && !(l_usage & GRALLOC_USAGE_PRIVATE_NONECACHE)) {
+            const bool cpuProducer =
+                    (l_usage & GRALLOC_USAGE_SW_WRITE_MASK) != 0;
+            if (!encoderYuv && !cpuProducer &&
+                !(l_usage & GRALLOC_USAGE_PRIVATE_NONECACHE)) {
                 l_usage |= GRALLOC_USAGE_PRIVATE_NONECACHE; // Exynos HWC wants ION-friendly memory allocation
                 ALOGD("%s added usage GRALLOC_USAGE_PRIVATE_NONECACHE because of format\n", __func__);
             }
@@ -791,13 +805,13 @@ static int alloc_device_free(alloc_device_t* dev, buffer_handle_t handle)
 #ifdef USE_PARTIAL_FLUSH
         ALOGD_IF(debug_partial_flush > 0,
             "%s: PARTIAL_FLUSH ump_id:%d === BEGIN === ump_mem_handle:%08x flags=%x usage=%x count:%d backingstore:%d",
-            __func__, hnd->ump_id, hnd->ump_mem_handle, hnd->flags, hnd->usage, count_rect(hnd->ump_id), hnd->backing_store);
+            __func__, hnd->ump_id, hnd->ump_mem_handle, hnd->flags, hnd->usage, count_rect(hnd->ump_id), hnd->ump_id);
         if (debug_partial_flush > 0)
             dump_rect();
 
         ALOGD_IF(debug_partial_flush > 0,
             "%s: PARTIAL_FLUSH ump_id:%d === release_rect === ump_mem_handle:%08x flags=%x usage=%x count:%d backingstore:%d",
-            __func__, hnd->ump_id, hnd->ump_mem_handle, hnd->flags, hnd->usage, count_rect(hnd->ump_id), hnd->backing_store);
+            __func__, hnd->ump_id, hnd->ump_mem_handle, hnd->flags, hnd->usage, count_rect(hnd->ump_id), hnd->ump_id);
         if (!release_rect((int)hnd->ump_id))
             ALOGE("%s: PARTIAL_FLUSH secure id: 0x%d, release error", __func__, (int)hnd->ump_id);
 
@@ -805,7 +819,7 @@ static int alloc_device_free(alloc_device_t* dev, buffer_handle_t handle)
             dump_rect();
         ALOGD_IF(debug_partial_flush > 0,
             "%s: PARTIAL_FLUSH ump_id:%d === END === ump_mem_handle:%08x flags=%x usage=%x count:%d backingstore:%d",
-            __func__, hnd->ump_id, hnd->ump_mem_handle, hnd->flags, hnd->usage, count_rect(hnd->ump_id), hnd->backing_store);
+            __func__, hnd->ump_id, hnd->ump_mem_handle, hnd->flags, hnd->usage, count_rect(hnd->ump_id), hnd->ump_id);
 #endif
 
         ump_mapped_pointer_release((ump_handle)hnd->ump_mem_handle);
