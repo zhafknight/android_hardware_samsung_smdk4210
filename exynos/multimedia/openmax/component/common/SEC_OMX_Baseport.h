@@ -39,7 +39,7 @@
 #define HEADER_STATE_ALLOCATED  (1 << 2)
 #define BUFFER_STATE_FREE        0
 
-#define MAX_BUFFER_NUM          20
+#define MAX_BUFFER_NUM          32
 
 #define INPUT_PORT_INDEX    0
 #define OUTPUT_PORT_INDEX   1

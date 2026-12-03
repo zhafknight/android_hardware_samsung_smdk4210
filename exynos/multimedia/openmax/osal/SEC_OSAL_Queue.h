@@ -31,7 +31,7 @@
 #include "OMX_Core.h"
 
 
-#define MAX_QUEUE_ELEMENTS    10
+#define MAX_QUEUE_ELEMENTS    32
 
 typedef struct _SEC_QElem
 {

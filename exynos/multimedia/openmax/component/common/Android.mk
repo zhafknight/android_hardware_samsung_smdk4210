@@ -9,7 +9,6 @@ LOCAL_SRC_FILES := \
 
 LOCAL_MODULE := libsecbasecomponent
 LOCAL_VENDOR_MODULE := true
-
 LOCAL_CFLAGS := -Wno-error
 
 LOCAL_STATIC_LIBRARIES := libsecosal
